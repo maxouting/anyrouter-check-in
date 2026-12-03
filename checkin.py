@@ -277,6 +277,50 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def login_with_password(
+	client,
+	account_name: str,
+	provider_config,
+	account: AccountConfig,
+	headers: dict,
+) -> dict | None:
+	"""使用用户名密码调用登录 API，返回后续请求所需的认证请求头。
+
+	- 新版 new-api：登录返回短期 JWT access_token，使用 Authorization: Bearer <token>
+	- 旧版 new-api：登录响应设置 session cookie，并在请求头携带用户 ID
+	"""
+	print(f'[NETWORK] {account_name}: Logging in with username and password via API')
+
+	login_url = f'{provider_config.domain}{provider_config.login_api_path}'
+	try:
+		response = client.post(
+			login_url,
+			headers=headers,
+			params={'turnstile': ''},
+			json={'username': account.username, 'password': account.password},
+			timeout=30,
+		)
+		result = response.json()
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Login request failed - {str(e)[:80]}')
+		return None
+
+	if not result.get('success'):
+		print(f'[FAILED] {account_name}: Login failed - HTTP {response.status_code} {result.get("message", "")}')
+		return None
+
+	print(f'[SUCCESS] {account_name}: API login successful')
+
+	data = result.get('data')
+	if not isinstance(data, dict):
+		return {}
+	if data.get('access_token'):
+		return {'Authorization': f'Bearer {data["access_token"]}'}
+	if data.get('id') is not None:
+		return {provider_config.api_user_key: str(data['id'])}
+	return {}
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
@@ -362,11 +406,18 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	# 认证优先级：API 账密 (JWT) > 浏览器邮箱密码 > session cookies
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	use_api_login = False
+	if account.has_api_login_credentials():
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		if all_cookies is None:
+			return False, None, None
+		auth_method = 'username/password (API JWT)'
+		use_api_login = True
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -391,7 +442,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -403,6 +454,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
+		use_api_login=use_api_login,
 	)
 
 
@@ -414,6 +466,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	use_api_login: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -443,6 +496,12 @@ def run_check_in_requests(
 				'Sec-Fetch-Mode': 'cors',
 				'Sec-Fetch-Site': 'same-origin',
 			}
+
+			if use_api_login:
+				auth_headers = login_with_password(client, account_name, provider_config, account, headers)
+				if auth_headers is None:
+					return False, None, None
+				headers.update(auth_headers)
 
 			api_user = api_user_override or account.api_user
 			if api_user:
