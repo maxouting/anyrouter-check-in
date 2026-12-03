@@ -23,6 +23,7 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	login_api_path: str = '/api/user/login'
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -61,6 +62,7 @@ class ProviderConfig:
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
 			persist_profile=data.get('persist_profile', default_persist_profile),
+			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else '/api/user/login'),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -86,7 +88,9 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				# 2026-11 起 AnyRouter 升级到新版 new-api：签到接口改为 /api/user/checkin，
+				# 认证改为用户名密码登录后获得的 JWT access_token
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -154,6 +158,7 @@ class AccountConfig:
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
+	username: str | None = None
 	password: str | None = None
 
 	@classmethod
@@ -168,11 +173,16 @@ class AccountConfig:
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
+			username=data.get('username'),
 			password=data.get('password'),
 		)
 
+	def has_api_login_credentials(self) -> bool:
+		"""是否配置了 API 用户名密码登录（新版 new-api JWT 认证）"""
+		return bool(self.username and self.password)
+
 	def has_login_credentials(self) -> bool:
-		"""是否配置了邮箱密码登录"""
+		"""是否配置了邮箱密码浏览器登录"""
 		return bool(self.email and self.password)
 
 	def get_display_name(self, index: int) -> str:
@@ -205,19 +215,18 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
+			has_api_login = bool(account_dict.get('username') and account_dict.get('password'))
+			has_login = bool(account_dict.get('email') and account_dict.get('password'))
+			has_cookies = bool('cookies' in account_dict and account_dict['cookies'])
 
-			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
+			if 'api_user' not in account_dict and not has_login and not has_api_login:
+				print(
+					f'ERROR: Account {i + 1} missing required field (api_user) - only username/email+password login can omit it'
+				)
+				return None
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_cookies and not has_login and not has_api_login:
+				print(f'ERROR: Account {i + 1} must have cookies, username+password, or email+password')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
